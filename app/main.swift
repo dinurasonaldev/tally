@@ -164,8 +164,8 @@ func tabScript(_ tty: String) -> String {
 
 final class Store: ObservableObject {
     @Published private(set) var sessions: [Session] = []
-    @Published var small = UserDefaults.standard.bool(forKey: "small") { didSet { UserDefaults.standard.set(small, forKey: "small") } }
-    @Published var muted = UserDefaults.standard.bool(forKey: "muted") { didSet { UserDefaults.standard.set(muted, forKey: "muted") } }
+    @Published var small = !testing && UserDefaults.standard.bool(forKey: "small") { didSet { if !testing { UserDefaults.standard.set(small, forKey: "small") } } }
+    @Published var muted = !testing && UserDefaults.standard.bool(forKey: "muted") { didSet { if !testing { UserDefaults.standard.set(muted, forKey: "muted") } } }
     private var all: [String: Session] = [:]
     private var arrival: [String] = []
     private var events: [String: Tail] = [:]
@@ -206,6 +206,14 @@ final class Store: ObservableObject {
         if testing, let d = try? JSONSerialization.data(withJSONObject: sessions.map { ["id": $0.id, "name": $0.name, "status": $0.status] }) {
             try? d.write(to: eventDir.appendingPathComponent("view.json"), options: .atomic)
         }
+    }
+
+    /// ×: closes Tally only. The note lists today's sessions, so hook.js keeps Tally closed for them
+    /// and opens it again on the first message of a new one.
+    func close() {
+        let ids = ((try? FileManager.default.contentsOfDirectory(atPath: eventDir.path)) ?? []).filter { $0.hasSuffix(".log") }.map { String($0.dropLast(4)) }
+        try? ids.joined(separator: "\n").write(to: eventDir.appendingPathComponent("closed"), atomically: true, encoding: .utf8)
+        NSApp.terminate(nil)
     }
 
     /// ↗
@@ -354,8 +362,7 @@ struct Panel: View {
             HStack(spacing: 2) {
                 Text("Tally").font(.system(size: 12, weight: .bold, design: .monospaced)).foregroundColor(.white.opacity(0.9))
                 Spacer()
-                Tool(symbol: store.muted ? "speaker.slash.fill" : "speaker.wave.2.fill", hint: store.muted ? "Turn sound on" : "Mute") { store.muted.toggle() }
-                Tool(symbol: "chevron.up", hint: "Shrink") { store.small = true }
+                buttons
             }
             .padding(.leading, 8)
             if store.sessions.isEmpty {
@@ -387,13 +394,27 @@ struct Panel: View {
         }
     }
 
-    private var smallView: some View {
-        HStack(spacing: 4) {
-            if store.sessions.isEmpty { Text("All quiet").font(.system(size: 11)).foregroundColor(.white.opacity(0.5)) }
-            ForEach(store.sessions) { s in Tile(mood: s.mood, seed: s.tint, size: 36).help("\(s.name): \(s.status)") }
-            Tool(symbol: "chevron.down", hint: "Expand") { store.small = false }
+    private var buttons: some View {
+        HStack(spacing: 2) {
+            Tool(symbol: store.muted ? "speaker.slash.fill" : "speaker.wave.2.fill", hint: store.muted ? "Turn sound on" : "Mute") { store.muted.toggle() }
+            Tool(symbol: store.small ? "chevron.down" : "chevron.up", hint: store.small ? "Expand" : "Shrink") { store.small.toggle() }
+            Tool(symbol: "xmark", hint: "Close Tally (your sessions keep running)") { store.close() }
         }
-        .padding(.leading, 9).padding(.trailing, 5).padding(.vertical, 5)
+    }
+
+    /// One row, same width: the first robots and the most important status.
+    private var smallView: some View {
+        let list = store.sessions, asking = list.filter { $0.mood == .needsYou }.count, done = list.filter { $0.mood == .done }.count
+        return HStack(spacing: 3) {
+            ForEach(list.prefix(3)) { s in Tile(mood: s.mood, seed: s.tint, size: 34).help("\(s.name): \(s.status)") }
+            if list.count > 3 { Text("+\(list.count - 3)").font(.system(size: 11, design: .monospaced)).foregroundColor(.white.opacity(0.55)) }
+            Text(asking > 0 ? (asking == 1 ? "1 needs you" : "\(asking) need you") : done > 0 ? "\(done) done" : list.isEmpty ? "All quiet" : "Working")
+                .font(.system(size: 11, weight: .medium, design: .monospaced)).lineLimit(1)
+                .foregroundColor(asking > 0 ? amber : done > 0 ? green : .white.opacity(0.55)).padding(.leading, 9)
+            Spacer(minLength: 0)
+            buttons
+        }
+        .padding(.horizontal, 8).padding(.vertical, 5).frame(width: 310)
     }
 }
 
@@ -452,6 +473,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if !testing, let saved = UserDefaults.standard.string(forKey: "corner").map(NSPointFromString),
            NSScreen.screens.contains(where: { $0.frame.insetBy(dx: -2, dy: -2).contains(saved) }) { corner = saved }
         window.setFrameOrigin(NSPoint(x: corner.x - 310, y: corner.y - 80))
+        try? FileManager.default.removeItem(at: eventDir.appendingPathComponent("closed"))  // open again, however that happened
         store.refresh()
         window.contentView = NSHostingView(rootView: Panel(store: store) { [weak self] size in
             DispatchQueue.main.async { self?.fit(size) }

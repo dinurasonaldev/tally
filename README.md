@@ -12,7 +12,9 @@ A small floating window for your Mac that shows which Claude Code sessions need 
 | **Done, waiting for you** | Claude has finished |
 | **Working** | Nothing to do yet |
 
-Sessions that need you go to the top. The ↗ button opens the session: the exact VS Code chat or Terminal tab. Other terminal apps just come to the front. The speaker mutes the sound and the arrow shrinks the window.
+Sessions that need you go to the top. The ↗ button opens the session: the exact VS Code chat or Terminal tab. Other terminal apps just come to the front. The speaker mutes the sound and the arrow shrinks the window to one row.
+
+The × closes Tally, not your sessions. It stays closed while you keep chatting and comes back with the first message of a new session. To open it sooner, double-click `Tally.app` in the `tally` folder.
 
 Drag the window from anywhere to move it, on any screen. It remembers its spot.
 

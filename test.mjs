@@ -16,7 +16,8 @@ const fire = (session_id, hook_event_name, more = {}, env = {}) => {
 const view = () => JSON.parse(fs.readFileSync(path.join(DIR, "view.json")));
 const status = (id) => view().find((s) => s.id === id)?.status;
 const ASK = "Needs your answer", DONE = "Done, waiting for you", WORK = "Working";
-const app = spawn(path.join(HERE, "Tally.app/Contents/MacOS/Tally"), [], { env: { ...process.env, TALLY_DIR: DIR }, stdio: "inherit" });
+const open = () => spawn(path.join(HERE, "Tally.app/Contents/MacOS/Tally"), [], { env: { ...process.env, TALLY_DIR: DIR }, stdio: "inherit" });
+let app = open();
 try {
   for (let i = 0; i < 80 && !fs.existsSync(path.join(DIR, "view.json")); i++) await sleep(100);  // first start can be slow
   const esc = (at) => JSON.stringify({ type: "user", timestamp: new Date(at).toISOString(), message: { content: [{ type: "text", text: "[Request interrupted by user]" }] } }) + "\n";
@@ -50,10 +51,27 @@ try {
   };
   check("drag from the title", await drag(200, 20, -300, -120), [-300, -120, false]);
   check("drag from a session row", await drag(180, 70, -2500, 90), [-2500, 90, false]);
-  check("drag that starts on the shrink button doesn't press it", await drag(20, 20, 150, -60), [150, -60, false]);
-  check("a click on the shrink button still works", await drag(20, 20, 0, 0), [0, 0, true]);
-  check("and clicking it again expands", (await drag(17, 21, 0, 0))[2], true);
-  check("a shaky click still counts as a click", (await drag(20, 20, 2, 1))[2], true);
+  check("drag that starts on the shrink button doesn't press it", await drag(46, 20, 150, -60), [150, -60, false]);
+  check("a click on the shrink button still works", await drag(46, 20, 0, 0), [0, 0, true]);
+  check("and clicking it again expands", (await drag(46, 22, 0, 0))[2], true);
+  check("a shaky click still counts as a click", (await drag(46, 20, 2, 1))[2], true);
+  if (process.argv[3]) { fs.writeFileSync(path.join(DIR, "picture-please"), ""); await sleep(1200); fs.copyFileSync(path.join(DIR, "picture.png"), process.argv[3]); }
+  await drag(46, 22, 0, 0);  // expand again
+  const woken = () => { try { return fs.readFileSync(path.join(DIR, "woken"), "utf8").trim().split("\n"); } catch { return []; } };
+  check("messages wake Tally", woken().includes("work"), true);
+  fs.rmSync(path.join(DIR, "woken"));
+  const quit = new Promise((r) => app.once("exit", () => r(true)));
+  drag(20, 20, 0, 0).catch(() => {});
+  check("x closes Tally", await Promise.race([quit, sleep(3000).then(() => false)]), true);
+  check("and leaves the sessions alone", keeper.exitCode === null && keeper.signalCode === null, true);
+  fire("work", "UserPromptSubmit", { transcript_path: chat }); fire("new", "SessionStart");
+  check("stays closed while you keep chatting", woken(), []);
+  fire("new", "UserPromptSubmit");
+  check("a new session brings it back", woken(), ["new"]);
+  fs.rmSync(path.join(DIR, "view.json")); app = open();
+  for (let i = 0; i < 80 && !fs.existsSync(path.join(DIR, "view.json")); i++) await sleep(100);
+  check("everything is still there", view().map((s) => s.id).sort(), ["ask", "done", "fail", "new", "work"]);
+  check("and it opens normally again", fs.existsSync(path.join(DIR, "closed")), false);
   fire("ask", "PostToolUse", { tool_name: "Edit", tool_input: { b: 1, file_path: "/secret-path" } });
   fs.appendFileSync(chat, esc(Date.now()));
   fire("done", "SessionEnd");

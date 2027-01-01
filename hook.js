@@ -45,9 +45,12 @@ function main() {
   fs.appendFileSync(path.join(dir, d.session_id + ".log"), JSON.stringify(line) + "\n", { mode: 0o600 });
 
   // Wake the widget (does nothing if it's already open).
-  if (!process.env.TALLY_DIR && (kind === "start" || kind === "prompt")) {
-    spawn("/usr/bin/open", ["-g", path.join(__dirname, "Tally.app")], { detached: true, stdio: "ignore" }).unref();
-  }
+  if (kind !== "start" && kind !== "prompt") return;
+  let closed = null;  // sessions that were around when you pressed ×
+  try { closed = fs.readFileSync(path.join(dir, "closed"), "utf8").split("\n"); } catch {}
+  if (closed && (kind === "start" || closed.includes(d.session_id))) return;  // stay closed until a new session's first message
+  if (process.env.TALLY_DIR) return fs.appendFileSync(path.join(dir, "woken"), d.session_id + "\n");  // test copy
+  spawn("/usr/bin/open", ["-g", path.join(__dirname, "Tally.app")], { detached: true, stdio: "ignore" }).unref();
 }
 
 try { main(); } catch {}
