@@ -14,6 +14,8 @@ A small floating window for your Mac that shows which Claude Code sessions need 
 
 Sessions that need you go to the top. The ↗ button opens the session: the exact VS Code chat or Terminal tab. Other terminal apps just come to the front. The speaker mutes the sound and the arrow shrinks the window.
 
+Drag the window from anywhere to move it, on any screen. It remembers its spot.
+
 Tally only shows status. It can't approve, answer or change anything in Claude Code.
 
 ## Install

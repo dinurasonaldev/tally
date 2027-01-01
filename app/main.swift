@@ -399,20 +399,53 @@ struct Panel: View {
 
 // MARK: - Window
 
+/// Drag it from anywhere, to any screen. A press is held back until it's clear whether it's a click or a drag,
+/// so dragging from a button never presses it.
+final class FloatingPanel: NSPanel {
+    private var press: NSEvent?
+    private var dragging = false
+    private var clicking = false
+    var moved: () -> Void = {}
+
+    override func sendEvent(_ e: NSEvent) {
+        switch e.type {
+        case .leftMouseDown:
+            press = e; dragging = false
+        case .leftMouseDragged:
+            guard let press else { return super.sendEvent(e) }
+            let dx = e.locationInWindow.x - press.locationInWindow.x, dy = e.locationInWindow.y - press.locationInWindow.y
+            if dragging || hypot(dx, dy) > 4 {
+                dragging = true
+                setFrameOrigin(NSPoint(x: frame.minX + dx, y: frame.minY + dy))
+            }
+        case .leftMouseUp:
+            if clicking { clicking = false; return super.sendEvent(e) }
+            guard let down = press else { return super.sendEvent(e) }
+            press = nil
+            if dragging { dragging = false; return moved() }
+            clicking = true  // a plain click: hand over the press now and the release right after it
+            NSApp.postEvent(e, atStart: true)
+            super.sendEvent(down)
+        default:
+            super.sendEvent(e)
+        }
+    }
+}
+
 final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let store = Store()
-    var window: NSPanel!
+    var window: FloatingPanel!
     var timer: Timer?
 
     func applicationDidFinishLaunching(_ n: Notification) {
-        window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 310, height: 80), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        window = FloatingPanel(contentRect: NSRect(x: 0, y: 0, width: 310, height: 80), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         window.level = .floating
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = true
         window.hidesOnDeactivate = false
-        window.isMovableByWindowBackground = true
+        window.moved = { [weak self] in self?.remember() }
         window.delegate = self
         let area = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         var corner = NSPoint(x: area.maxX - 16, y: area.maxY - 16)
@@ -423,10 +456,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.contentView = NSHostingView(rootView: Panel(store: store) { [weak self] size in
             DispatchQueue.main.async { self?.fit(size) }
         })
-        if !testing { window.orderFrontRegardless() }
+        if testing { window.alphaValue = 0 }  // there, but invisible
+        window.orderFrontRegardless()
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             self?.store.refresh()
-            if testing { self?.picture() }
+            if testing { self?.picture(); self?.practiceDrag() }
         }
     }
 
@@ -437,11 +471,47 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.invalidateShadow()
     }
 
-    func windowDidMove(_ n: Notification) {
+    /// Keeps the spot for next time.
+    func remember() {
         if !testing { UserDefaults.standard.set(NSStringFromPoint(NSPoint(x: window.frame.maxX, y: window.frame.maxY)), forKey: "corner") }
     }
 
+    /// If its screen was unplugged, come back to the main one.
+    func applicationDidChangeScreenParameters(_ n: Notification) {
+        guard let home = NSScreen.main?.visibleFrame, !NSScreen.screens.contains(where: { $0.visibleFrame.intersection(window.frame).width > 60 }) else { return }
+        window.setFrameOrigin(NSPoint(x: home.maxX - 16 - window.frame.width, y: home.maxY - 16 - window.frame.height))
+        remember()
+    }
+
     func windowDidChangeOcclusionState(_ n: Notification) { stage.onScreen = testing || window.occlusionState.contains(.visible) }
+
+    /// Test copy only: presses at a point, drags by an amount, lets go, and reports what happened.
+    func practiceDrag() {
+        let ask = eventDir.appendingPathComponent("drag.json")
+        guard let d = try? Data(contentsOf: ask), let v = try? JSONSerialization.jsonObject(with: d) as? [String: Double] else { return }
+        try? FileManager.default.removeItem(at: ask)
+        let before = window.frame, small = store.small
+        let start = NSPoint(x: before.width - v["right"]!, y: before.height - v["top"]!)
+        func send(_ type: NSEvent.EventType, _ screen: NSPoint) {
+            let at = NSPoint(x: screen.x - window.frame.minX, y: screen.y - window.frame.minY)
+            NSEvent.mouseEvent(with: type, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                               context: nil, eventNumber: 1, clickCount: 1, pressure: 1).map(window.sendEvent)
+        }
+        let from = NSPoint(x: before.minX + start.x, y: before.minY + start.y)
+        // spread out like a real hand, not all in one instant
+        let still = v["dx"] == 0 && v["dy"] == 0
+        send(.leftMouseDown, from)
+        if !still {
+            for i in 1...10 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 0.02) { send(.leftMouseDragged, NSPoint(x: from.x + v["dx"]! * Double(i) / 10, y: from.y + v["dy"]! * Double(i) / 10)) }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { send(.leftMouseUp, NSPoint(x: from.x + v["dx"]!, y: from.y + v["dy"]!)) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [self] in
+            let out: [String: Any] = ["dx": window.frame.minX - before.minX, "dy": window.frame.maxY - before.maxY, "pressed": store.small != small, "screens": NSScreen.screens.count]
+            try? JSONSerialization.data(withJSONObject: out).write(to: eventDir.appendingPathComponent("dragged.json"), options: .atomic)
+        }
+    }
 
     /// Test copy only: saves a picture of its own window when asked.
     func picture() {

@@ -18,6 +18,7 @@ const status = (id) => view().find((s) => s.id === id)?.status;
 const ASK = "Needs your answer", DONE = "Done, waiting for you", WORK = "Working";
 const app = spawn(path.join(HERE, "Tally.app/Contents/MacOS/Tally"), [], { env: { ...process.env, TALLY_DIR: DIR }, stdio: "inherit" });
 try {
+  for (let i = 0; i < 80 && !fs.existsSync(path.join(DIR, "view.json")); i++) await sleep(100);  // first start can be slow
   const esc = (at) => JSON.stringify({ type: "user", timestamp: new Date(at).toISOString(), message: { content: [{ type: "text", text: "[Request interrupted by user]" }] } }) + "\n";
   const chat = path.join(DIR, "chat.jsonl");
   fs.writeFileSync(chat, esc(Date.now() - 60000) + JSON.stringify({ type: "ai-title", aiTitle: "Redesign the shop page" }) + "\n");
@@ -41,6 +42,18 @@ try {
   check("nothing recorded for outside sessions", fs.readdirSync(DIR).filter((f) => /outside|sibling/.test(f)), []);
   check("no prompts or tool details stored", fs.readdirSync(DIR).filter((f) => f.endsWith(".log")).some((f) => /secret/.test(fs.readFileSync(path.join(DIR, f)))), false);
   if (process.argv[2]) { fs.writeFileSync(path.join(DIR, "picture-please"), ""); await sleep(1200); fs.copyFileSync(path.join(DIR, "picture.png"), process.argv[2]); }
+  const drag = async (right, top, dx, dy) => {
+    const out = path.join(DIR, "dragged.json"); fs.rmSync(out, { force: true });
+    fs.writeFileSync(path.join(DIR, "drag.tmp"), JSON.stringify({ right, top, dx, dy })); fs.renameSync(path.join(DIR, "drag.tmp"), path.join(DIR, "drag.json"));
+    for (let i = 0; i < 20 && !fs.existsSync(out); i++) await sleep(100);
+    const r = JSON.parse(fs.readFileSync(out)); return [Math.round(r.dx), Math.round(r.dy), r.pressed];
+  };
+  check("drag from the title", await drag(200, 20, -300, -120), [-300, -120, false]);
+  check("drag from a session row", await drag(180, 70, -2500, 90), [-2500, 90, false]);
+  check("drag that starts on the shrink button doesn't press it", await drag(20, 20, 150, -60), [150, -60, false]);
+  check("a click on the shrink button still works", await drag(20, 20, 0, 0), [0, 0, true]);
+  check("and clicking it again expands", (await drag(17, 21, 0, 0))[2], true);
+  check("a shaky click still counts as a click", (await drag(20, 20, 2, 1))[2], true);
   fire("ask", "PostToolUse", { tool_name: "Edit", tool_input: { b: 1, file_path: "/secret-path" } });
   fs.appendFileSync(chat, esc(Date.now()));
   fire("done", "SessionEnd");
