@@ -21,7 +21,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>Tally</string>
   <key>CFBundleExecutable</key><string>Tally</string>
   <key>CFBundleIconFile</key><string>Tally</string>
-  <key>NSAppleEventsUsageDescription</key><string>Lets the arrow button open the exact Terminal tab a session is in. Tally only selects the tab.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Lets the arrow button open the exact Terminal tab a session is in. Tally only checks which tab is selected and selects tabs.</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>1.0</string>
   <key>LSUIElement</key><true/>

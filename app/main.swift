@@ -1,6 +1,8 @@
 // Tally: shows which Claude Code sessions need you. Status only: it can't answer or approve anything,
 // and it has no network code. hook.js writes the event files this app reads.
+import Carbon.HIToolbox
 import Cocoa
+import Combine
 import SwiftUI
 
 let env = ProcessInfo.processInfo.environment
@@ -28,6 +30,9 @@ struct Session: Identifiable {
     var pending: [Pending] = []
     var lastActive = 0.0  // last prompt or tool start
     var lastEvent = 0.0
+    var alerts = 0  // goes up each time it asks or finishes, so each one pops up once
+    var prompts: [Double] = []  // your messages since it last finished: the first one started the job
+    var started = 0.0, finished = 0.0  // finished is 0 while it runs
     var project = "", transcript = "", via = "", app = ""
     var pid: pid_t = 0
     let tint: Int
@@ -41,10 +46,16 @@ struct Session: Identifiable {
         }
     }
 
+    /// The app the session runs in.
+    var home: String {
+        via == "claude-vscode" ? "com.microsoft.VSCode" : via == "claude-desktop" ? "com.anthropic.claudefordesktop" : app
+    }
+
     mutating func settle() { pending = []; if mood == .needsYou { mood = .working } }
 
     mutating func apply(_ e: [String: Any]) {
         let at = e["at"] as? Double ?? 0
+        let was = mood
         lastEvent = at
         if let p = e["project"] as? String { project = p }
         if let t = e["transcript"] as? String, !t.isEmpty { transcript = t }
@@ -54,8 +65,10 @@ struct Session: Identifiable {
         switch e["kind"] as? String {
         case "prompt":
             visible = true; lastActive = at; pending = []; mood = .working
+            begin(at)
         case "pre":
             visible = true; lastActive = at
+            if prompts.isEmpty { begin(at) }  // it picked up again by itself
             if pending.isEmpty { mood = .working }
         case "ask":
             visible = true
@@ -67,12 +80,16 @@ struct Session: Identifiable {
         case "note":
             if ["permission_prompt", "elicitation_dialog", "agent_needs_input"].contains(e["note"] as? String ?? "") { mood = .needsYou }
         case "stop":
-            pending = []; mood = .done
+            pending = []; mood = .done; finish(at)
         case "end":
             ended = true
         default: break
         }
+        if mood != .working, mood != was || e["kind"] as? String == "ask" { alerts += 1 }
     }
+
+    private mutating func begin(_ at: Double) { prompts.append(at); started = prompts[0]; finished = 0 }
+    private mutating func finish(_ at: Double) { prompts = []; finished = at }
 
     /// Chat file lines: the session's title, and Esc (which has no hook of its own).
     mutating func read(_ row: [String: Any]) {
@@ -83,9 +100,13 @@ struct Session: Identifiable {
             guard let content = (row["message"] as? [String: Any])?["content"] else { return }
             let texts = (content as? String).map { [$0] } ?? (content as? [[String: Any]] ?? []).compactMap { $0["text"] as? String }
             guard texts.contains(where: { $0.hasPrefix("[Request interrupted by user") }),
-                  let stamp = row["timestamp"] as? String, let when = isoDate.date(from: stamp),
-                  when.timeIntervalSince1970 > lastActive else { return }
-            pending = []; mood = .done
+                  let stamp = row["timestamp"] as? String, let when = isoDate.date(from: stamp)?.timeIntervalSince1970 else { return }
+            if when > lastActive {
+                pending = []; mood = .done
+                if finished == 0 { finish(when) }
+            } else if let first = prompts.first(where: { $0 > when }) {  // stopped, then given a new job
+                prompts.removeAll { $0 <= when }; started = first
+            }
         default: break
         }
     }
@@ -162,9 +183,37 @@ func tabScript(_ tty: String) -> String {
     """
 }
 
+/// The tab you're looking at in Terminal. Only asks if you've already allowed it, so a pop-up never causes a permission prompt.
+func selectedTerminalTab() -> String? {
+    let terminal = NSAppleEventDescriptor(bundleIdentifier: "com.apple.Terminal")
+    guard AEDeterminePermissionToAutomateTarget(terminal.aeDesc, typeWildCard, typeWildCard, false) == noErr else { return nil }
+    let source = """
+    with timeout of 1 second
+        tell application id "com.apple.Terminal" to get tty of selected tab of front window
+    end timeout
+    """
+    var error: NSDictionary?
+    return NSAppleScript(source: source)?.executeAndReturnError(&error).stringValue
+}
+
+/// A pop-up for one session.
+struct Card: Identifiable, Equatable {
+    let id: String
+    var name: String
+    let mood: Mood
+    let status: String
+    let tint: Int
+    let started: Double, finished: Double
+    var until: Double?  // nil: stays until you answer
+}
+
 final class Store: ObservableObject {
     @Published private(set) var sessions: [Session] = []
-    @Published var small = !testing && UserDefaults.standard.bool(forKey: "small") { didSet { if !testing { UserDefaults.standard.set(small, forKey: "small") } } }
+    @Published private(set) var cards: [Card] = []
+    var hovered: String?  // a card under the mouse doesn't leave
+    private var seen: [String: Int] = [:]
+    private var held: Set<String> = []  // questions you were already looking at: they pop up if you leave without answering
+    private var ticks = 0
     @Published var muted = !testing && UserDefaults.standard.bool(forKey: "muted") { didSet { if !testing { UserDefaults.standard.set(muted, forKey: "muted") } } }
     private var all: [String: Session] = [:]
     private var arrival: [String] = []
@@ -197,18 +246,61 @@ final class Store: ObservableObject {
             if s.visible, s.mood == .needsYou, before != .needsYou, now - s.lastEvent < 10, !muted, !testing { NSSound(named: "Glass")?.play() }
             all[id] = s
         }
+        updateCards(now)
         let list = arrival.compactMap { all[$0] }.filter(\.visible)
         let sorted = Mood.allInOrder.flatMap { m in list.filter { $0.mood == m } }
-        if sorted.map({ [$0.id, $0.name, $0.status] }) != sessions.map({ [$0.id, $0.name, $0.status] }) { sessions = sorted }
+        func shown(_ s: Session) -> [String] { [s.id, s.name, s.status, "\(s.started)", "\(s.finished)"] }
+        if sorted.map(shown) != sessions.map(shown) { sessions = sorted }
 
         if !sessions.isEmpty { quietSince = Date() }
         else if !testing, Date().timeIntervalSince(quietSince) > 60 { NSApp.terminate(nil) }  // the hook opens it again
-        if testing, let d = try? JSONSerialization.data(withJSONObject: sessions.map { ["id": $0.id, "name": $0.name, "status": $0.status] }) {
+        if testing { try? JSONSerialization.data(withJSONObject: cards.map(\.id)).write(to: eventDir.appendingPathComponent("cards.json"), options: .atomic) }
+        if testing, let d = try? JSONSerialization.data(withJSONObject: sessions.map { ["id": $0.id, "name": $0.name, "status": $0.status, "started": $0.started, "finished": $0.finished] as [String: Any] }) {
             try? d.write(to: eventDir.appendingPathComponent("view.json"), options: .atomic)
         }
     }
 
-    /// ×: closes Tally only. The note lists today's sessions, so hook.js keeps Tally closed for them
+    private func updateCards(_ now: Double) {
+        ticks += 1
+        var next = cards.filter { c in
+            guard let s = all[c.id], s.mood == c.mood else { return false }  // answered, or moved on
+            return c.until.map { $0 > now || hovered == c.id } ?? true
+        }
+        if !next.contains(where: { $0.id == hovered }) { hovered = nil }  // it left from under the mouse
+        for i in next.indices { next[i].name = all[next[i].id]!.name }
+        held = held.filter { all[$0]?.mood == .needsYou }
+        func show(_ s: Session) {
+            next.removeAll { $0.id == s.id }
+            next.append(Card(id: s.id, name: s.name, mood: s.mood, status: s.status, tint: s.tint, started: s.started, finished: s.finished, until: s.mood == .done ? now + 6 : nil))
+        }
+        for s in arrival.compactMap({ all[$0] }) where s.visible {
+            if s.alerts != seen[s.id, default: 0] {
+                seen[s.id] = s.alerts
+                if s.mood == .needsYou {
+                    if next.contains(where: { $0.id == s.id }) { continue }
+                    if looking(at: s) { held.insert(s.id) } else { show(s) }
+                } else if s.mood == .done, now - s.lastEvent < 10, !looking(at: s) {
+                    show(s)
+                }
+            } else if held.contains(s.id), ticks % 4 == 0, !looking(at: s) {
+                held.remove(s.id); show(s)
+            }
+        }
+        if next != cards { cards = next }
+    }
+
+    /// Exact for Terminal tabs. Other apps don't say which chat is showing, so there it only counts
+    /// when the app is in front and this is its only session.
+    private func looking(at s: Session) -> Bool {
+        if testing { return (try? String(contentsOf: eventDir.appendingPathComponent("looking"), encoding: .utf8)) == s.id }
+        guard !s.home.isEmpty, NSWorkspace.shared.frontmostApplication?.bundleIdentifier == s.home else { return false }
+        if s.home == "com.apple.Terminal", let mine = terminalDevice(s.pid), let current = selectedTerminalTab() { return mine == current }
+        return all.values.filter { $0.visible && $0.home == s.home }.count == 1
+    }
+
+    func dismiss(_ id: String) { hovered = nil; held.remove(id); cards.removeAll { $0.id == id } }
+
+    /// Quit: closes Tally only. The note lists today's sessions, so hook.js keeps Tally closed for them
     /// and opens it again on the first message of a new one.
     func close() {
         let ids = ((try? FileManager.default.contentsOfDirectory(atPath: eventDir.path)) ?? []).filter { $0.hasSuffix(".log") }.map { String($0.dropLast(4)) }
@@ -218,7 +310,9 @@ final class Store: ObservableObject {
 
     /// ↗
     func open(_ id: String) {
+        dismiss(id)
         guard let s = all[id] else { return }
+        if testing { try? id.write(to: eventDir.appendingPathComponent("opened"), atomically: true, encoding: .utf8); return }
         let ws = NSWorkspace.shared
         func front(_ bundle: String) {
             guard let app = ws.urlForApplication(withBundleIdentifier: bundle) else { return }
@@ -345,24 +439,105 @@ struct Tool: View {
     }
 }
 
+/// 45s, 28m 56s, 1h 04m
+func duration(_ seconds: Double) -> String {
+    let t = max(0, Int(seconds))
+    return t < 60 ? "\(t)s" : t < 3600 ? "\(t / 60)m \(t % 60)s" : String(format: "%dh %02dm", t / 3600, t % 3600 / 60)
+}
+
+/// How long the job has been running, or how long it took.
+struct Clock: View {
+    let started: Double, finished: Double
+    var body: some View {
+        Group {
+            if finished > 0 { Text(duration(finished - started)) } else {
+                TimelineView(.periodic(from: Date(timeIntervalSince1970: started), by: 1)) { Text(duration($0.date.timeIntervalSince1970 - started)) }
+            }
+        }
+        .font(.system(size: 11, design: .monospaced)).foregroundColor(.white.opacity(0.55)).fixedSize()
+        .help(finished > 0 ? "How long it took" : "How long it's been running")
+    }
+}
+
+/// Robot, name, time and status: the same in a pop-up and in the list.
+struct Summary: View {
+    let name: String, status: String, mood: Mood, tint: Int, started: Double, finished: Double
+    var body: some View {
+        HStack(spacing: 10) {
+            Tile(mood: mood, seed: tint)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    Text(name).font(.system(size: 12, weight: .semibold, design: .monospaced)).foregroundColor(.white).lineLimit(1)
+                    if started > 0 { Clock(started: started, finished: finished) }
+                }
+                Text(status).font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(mood == .needsYou ? amber : mood == .done ? green : .white.opacity(0.55))
+            }
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+/// Click anywhere to open the session. Lights up under the mouse to show it.
+struct Clickable: ViewModifier {
+    let radius: CGFloat
+    let run: () -> Void
+    @State private var over = false
+    func body(content: Content) -> some View {
+        content
+            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(.white.opacity(over ? 0.07 : 0)).allowsHitTesting(false))
+            .contentShape(Rectangle())
+            .onTapGesture(perform: run)
+            .onHover { over = $0 }
+            .accessibilityAction(.default, run)
+    }
+}
+
+extension View {
+    func box() -> some View {
+        background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(ink.opacity(0.97)))
+            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(.white.opacity(0.14)))
+    }
+}
+
+/// The pop-ups, one per session, stacked at the top right.
+struct Cards: View {
+    static let width: CGFloat = 350, height: CGFloat = 64, gap: CGFloat = 8, most = 6
+    @ObservedObject var store: Store
+
+    var body: some View {
+        VStack(spacing: Self.gap) {
+            ForEach(store.cards.prefix(Self.most)) { c in
+                HStack(spacing: 0) {
+                    Summary(name: c.name, status: c.status, mood: c.mood, tint: c.tint, started: c.started, finished: c.finished)
+                    Tool(symbol: "arrow.up.forward.app", hint: "Open this session") { store.open(c.id) }
+                    Tool(symbol: "xmark", hint: "Dismiss") { store.dismiss(c.id) }
+                }
+                .padding(.horizontal, 8).frame(width: Self.width, height: Self.height)
+                .box()
+                .modifier(Clickable(radius: 11) { store.open(c.id) })
+                .onHover { store.hovered = $0 ? c.id : store.hovered == c.id ? nil : store.hovered }
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .animation(.easeOut(duration: 0.25), value: store.cards.map(\.id))
+    }
+}
+
+/// The full list, under the menu bar icon.
 struct Panel: View {
     @ObservedObject var store: Store
+    let opened: () -> Void
     let resized: (CGSize) -> Void
 
     var body: some View {
-        Group { if store.small { smallView } else { fullView } }
-            .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(ink.opacity(0.97)))
-            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(.white.opacity(0.1)))
-            .fixedSize()
-            .background(GeometryReader { g in Color.clear.onAppear { resized(g.size) }.onChange(of: g.size) { resized($0) } })
-    }
-
-    private var fullView: some View {
         VStack(spacing: 5) {
             HStack(spacing: 2) {
                 Text("Tally").font(.system(size: 12, weight: .bold, design: .monospaced)).foregroundColor(.white.opacity(0.9))
                 Spacer()
-                buttons
+                Tool(symbol: store.muted ? "speaker.slash.fill" : "speaker.wave.2.fill", hint: store.muted ? "Turn sound on" : "Mute") { store.muted.toggle() }
+                Tool(symbol: "power", hint: "Quit Tally (your sessions keep running)") { store.close() }
             }
             .padding(.leading, 8)
             if store.sessions.isEmpty {
@@ -371,174 +546,198 @@ struct Panel: View {
                 ScrollView { rows }.frame(height: 560)
             } else { rows }
         }
-        .padding(8).frame(width: 310)
+        .padding(8).frame(width: Cards.width)
+        .box()
+        .fixedSize()
+        .background(GeometryReader { g in Color.clear.onAppear { resized(g.size) }.onChange(of: g.size) { resized($0) } })
     }
 
     private var rows: some View {
         VStack(spacing: 5) {
             ForEach(store.sessions) { s in
-                HStack(spacing: 10) {
-                    Tile(mood: s.mood, seed: s.tint)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(s.name).font(.system(size: 12, weight: .semibold, design: .monospaced)).foregroundColor(.white).lineLimit(1)
-                        Text(s.status).font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(s.mood == .needsYou ? amber : s.mood == .done ? green : .white.opacity(0.55))
-                    }
-                    Spacer(minLength: 0)
-                    Tool(symbol: "arrow.up.forward.app", hint: "Open this session") { store.open(s.id) }
+                HStack(spacing: 0) {
+                    Summary(name: s.name, status: s.status, mood: s.mood, tint: s.tint, started: s.started, finished: s.finished)
+                    Tool(symbol: "arrow.up.forward.app", hint: "Open this session") { opened(); store.open(s.id) }
                 }
                 .padding(.horizontal, 8).padding(.vertical, 5)
                 .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(.white.opacity(s.mood == .needsYou ? 0.1 : 0.045)))
+                .modifier(Clickable(radius: 7) { opened(); store.open(s.id) })
                 .help((s.project as NSString).abbreviatingWithTildeInPath)
             }
         }
     }
-
-    private var buttons: some View {
-        HStack(spacing: 2) {
-            Tool(symbol: store.muted ? "speaker.slash.fill" : "speaker.wave.2.fill", hint: store.muted ? "Turn sound on" : "Mute") { store.muted.toggle() }
-            Tool(symbol: store.small ? "chevron.down" : "chevron.up", hint: store.small ? "Expand" : "Shrink") { store.small.toggle() }
-            Tool(symbol: "xmark", hint: "Close Tally (your sessions keep running)") { store.close() }
-        }
-    }
-
-    /// One row, same width: the first robots and the most important status.
-    private var smallView: some View {
-        let list = store.sessions, asking = list.filter { $0.mood == .needsYou }.count, done = list.filter { $0.mood == .done }.count
-        return HStack(spacing: 3) {
-            ForEach(list.prefix(3)) { s in Tile(mood: s.mood, seed: s.tint, size: 34).help("\(s.name): \(s.status)") }
-            if list.count > 3 { Text("+\(list.count - 3)").font(.system(size: 11, design: .monospaced)).foregroundColor(.white.opacity(0.55)) }
-            Text(asking > 0 ? (asking == 1 ? "1 needs you" : "\(asking) need you") : done > 0 ? "\(done) done" : list.isEmpty ? "All quiet" : "Working")
-                .font(.system(size: 11, weight: .medium, design: .monospaced)).lineLimit(1)
-                .foregroundColor(asking > 0 ? amber : done > 0 ? green : .white.opacity(0.55)).padding(.leading, 9)
-            Spacer(minLength: 0)
-            buttons
-        }
-        .padding(.horizontal, 8).padding(.vertical, 5).frame(width: 310)
-    }
 }
 
-// MARK: - Window
-
-/// Drag it from anywhere, to any screen. A press is held back until it's clear whether it's a click or a drag,
-/// so dragging from a button never presses it.
-final class FloatingPanel: NSPanel {
-    private var press: NSEvent?
-    private var dragging = false
-    private var clicking = false
-    var moved: () -> Void = {}
-
-    override func sendEvent(_ e: NSEvent) {
-        switch e.type {
-        case .leftMouseDown:
-            press = e; dragging = false
-        case .leftMouseDragged:
-            guard let press else { return super.sendEvent(e) }
-            let dx = e.locationInWindow.x - press.locationInWindow.x, dy = e.locationInWindow.y - press.locationInWindow.y
-            if dragging || hypot(dx, dy) > 4 {
-                dragging = true
-                setFrameOrigin(NSPoint(x: frame.minX + dx, y: frame.minY + dy))
-            }
-        case .leftMouseUp:
-            if clicking { clicking = false; return super.sendEvent(e) }
-            guard let down = press else { return super.sendEvent(e) }
-            press = nil
-            if dragging { dragging = false; return moved() }
-            clicking = true  // a plain click: hand over the press now and the release right after it
-            NSApp.postEvent(e, atStart: true)
-            super.sendEvent(down)
-        default:
-            super.sendEvent(e)
-        }
+/// The robot's head for the menu bar. macOS colors it to suit the bar.
+func menuBarIcon() -> NSImage {
+    let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
+        NSColor.black.set()
+        let rod = NSBezierPath(); rod.move(to: NSPoint(x: 6.5, y: 13)); rod.line(to: NSPoint(x: 5.2, y: 15.5)); rod.lineWidth = 1.3; rod.stroke()
+        NSBezierPath(ovalIn: NSRect(x: 3.6, y: 14.6, width: 2.8, height: 2.8)).fill()
+        let head = NSBezierPath(roundedRect: NSRect(x: 2, y: 2, width: 14, height: 11.5), xRadius: 4.5, yRadius: 4.5)
+        for x in [5.4, 10.2] { head.append(NSBezierPath(ovalIn: NSRect(x: x, y: 6, width: 2.4, height: 3.8))) }
+        head.windingRule = .evenOdd
+        head.fill()
+        return true
     }
+    image.isTemplate = true
+    image.accessibilityDescription = "Tally"
+    return image
+}
+
+// MARK: - Windows
+
+/// Buttons work on the first click, without taking you out of the app you're in.
+final class Host<V: View>: NSHostingView<V> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+func overlay() -> NSPanel {
+    let w = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 310, height: 80), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    w.level = .statusBar
+    w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    w.isOpaque = false
+    w.backgroundColor = .clear
+    w.hidesOnDeactivate = false
+    w.isReleasedWhenClosed = false
+    if testing { w.alphaValue = 0; w.ignoresMouseEvents = true }  // there, but invisible
+    return w
 }
 
 final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let store = Store()
-    var window: FloatingPanel!
+    let cards = overlay(), list = overlay()
+    var item: NSStatusItem?
     var timer: Timer?
+    var outside: Any?
+    var watching: [AnyCancellable] = []
+    var hotKey: EventHotKeyRef?
+    var listOpen = false
 
     func applicationDidFinishLaunching(_ n: Notification) {
-        window = FloatingPanel(contentRect: NSRect(x: 0, y: 0, width: 310, height: 80), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        window.level = .floating
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.hasShadow = true
-        window.hidesOnDeactivate = false
-        window.moved = { [weak self] in self?.remember() }
-        window.delegate = self
-        let area = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        var corner = NSPoint(x: area.maxX - 16, y: area.maxY - 16)
-        if !testing, let saved = UserDefaults.standard.string(forKey: "corner").map(NSPointFromString),
-           NSScreen.screens.contains(where: { $0.frame.insetBy(dx: -2, dy: -2).contains(saved) }) { corner = saved }
-        window.setFrameOrigin(NSPoint(x: corner.x - 310, y: corner.y - 80))
         try? FileManager.default.removeItem(at: eventDir.appendingPathComponent("closed"))  // open again, however that happened
-        store.refresh()
-        window.contentView = NSHostingView(rootView: Panel(store: store) { [weak self] size in
-            DispatchQueue.main.async { self?.fit(size) }
+        cards.hasShadow = false  // it would lag behind the sliding
+        cards.delegate = self; list.delegate = self
+        cards.contentView = Host(rootView: Cards(store: store))
+        list.contentView = Host(rootView: Panel(store: store, opened: { [weak self] in self?.showList(false) }) { [weak self] size in
+            DispatchQueue.main.async { self?.list.setContentSize(size); self?.placeList() }
         })
-        if testing { window.alphaValue = 0 }  // there, but invisible
-        window.orderFrontRegardless()
+        if !testing {
+            let i = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+            i.button?.image = menuBarIcon()
+            i.button?.imagePosition = .imageLeading
+            i.button?.target = self
+            i.button?.action = #selector(toggleList)
+            i.button?.toolTip = "Tally (⌥⌘T)"
+            item = i
+            registerHotKey()
+        }
+        // @Published announces a change just before it happens, so look on the next turn.
+        store.$cards.map { min($0.count, Cards.most) }.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.placeCards() }.store(in: &watching)
+        store.$sessions.map { $0.filter { $0.mood != .working }.count }.removeDuplicates().receive(on: DispatchQueue.main)
+            .sink { [weak self] n in self?.item?.button?.title = n > 0 ? " \(n)" : "" }.store(in: &watching)
+        store.refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             self?.store.refresh()
-            if testing { self?.picture(); self?.practiceDrag() }
+            if testing { self?.picture(); self?.practice() }
         }
     }
 
-    /// Grow and shrink from the top-right corner.
-    func fit(_ size: CGSize) {
-        let f = window.frame
-        window.setFrame(NSRect(x: f.maxX - size.width, y: f.maxY - size.height, width: size.width, height: size.height), display: true)
-        window.invalidateShadow()
+    /// hook.js opens Tally.app with every message you send, so this must not show anything.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool { false }
+
+    /// Top right of the screen you're using. Grows at once, but shrinks only after the leaving card has slid away.
+    func placeCards() {
+        let n = min(store.cards.count, Cards.most)
+        if n == 0 || listOpen {  // the list already shows them
+            DispatchQueue.main.asyncAfter(deadline: .now() + (listOpen ? 0 : 0.3)) { [self] in
+                if listOpen || store.cards.isEmpty { cards.orderOut(nil); store.hovered = nil; updateStage() }
+            }
+            return
+        }
+        let height = CGFloat(n) * (Cards.height + Cards.gap) - Cards.gap
+        guard let area = (cards.isVisible ? cards.screen : nil)?.visibleFrame ?? NSScreen.main?.visibleFrame else { return }
+        if cards.isVisible, height < cards.frame.height {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [self] in
+                if min(store.cards.count, Cards.most) == n { setCards(area, height) }
+            }
+        } else { setCards(area, height) }
+        cards.orderFrontRegardless()
+        updateStage()
     }
 
-    /// Keeps the spot for next time.
-    func remember() {
-        if !testing { UserDefaults.standard.set(NSStringFromPoint(NSPoint(x: window.frame.maxX, y: window.frame.maxY)), forKey: "corner") }
+    private func setCards(_ area: NSRect, _ height: CGFloat) {
+        cards.setFrame(NSRect(x: area.maxX - 12 - Cards.width, y: area.maxY - 10 - height, width: Cards.width, height: height), display: true)
     }
 
-    /// If its screen was unplugged, come back to the main one.
+    @objc func toggleList() { showList(!listOpen) }
+
+    func showList(_ on: Bool) {
+        listOpen = on
+        outside.map(NSEvent.removeMonitor); outside = nil
+        if on {
+            placeList()
+            list.orderFrontRegardless()
+            outside = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+                // A click on the icon itself is handled by toggleList.
+                if let icon = self?.item?.button?.window?.frame, icon.contains(NSEvent.mouseLocation) { return }
+                self?.showList(false)
+            }
+        } else { list.orderOut(nil) }
+        placeCards()
+        updateStage()
+    }
+
+    /// Under the icon, or at the top right if the icon is on another screen or hidden by the notch.
+    func placeList() {
+        guard let area = NSScreen.main?.visibleFrame else { return }
+        let size = list.frame.size
+        var x = area.maxX - 12 - size.width
+        if let icon = item?.button?.window?.frame, icon.midX > area.minX, icon.midX < area.maxX { x = min(x, max(area.minX + 12, icon.midX - size.width / 2)) }
+        list.setFrameOrigin(NSPoint(x: x, y: area.maxY - 6 - size.height))
+        list.invalidateShadow()
+    }
+
+    /// ⌥⌘T from any app. This kind of shortcut needs no permission and can't see other keys.
+    func registerHotKey() {
+        var pressed = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in delegate.toggleList(); return noErr }, 1, &pressed, nil, nil)
+        let id = EventHotKeyID(signature: 0x54414C59, id: 1)  // "TALY"
+        RegisterEventHotKey(UInt32(kVK_ANSI_T), UInt32(cmdKey | optionKey), id, GetApplicationEventTarget(), 0, &hotKey)
+    }
+
+    func updateStage() { stage.onScreen = testing || [cards, list].contains { $0.isVisible && $0.occlusionState.contains(.visible) } }
+    func windowDidChangeOcclusionState(_ n: Notification) { updateStage() }
     func applicationDidChangeScreenParameters(_ n: Notification) {
-        guard let home = NSScreen.main?.visibleFrame, !NSScreen.screens.contains(where: { $0.visibleFrame.intersection(window.frame).width > 60 }) else { return }
-        window.setFrameOrigin(NSPoint(x: home.maxX - 16 - window.frame.width, y: home.maxY - 16 - window.frame.height))
-        remember()
+        cards.orderOut(nil)  // so it picks the screen again
+        placeCards(); placeList()
     }
 
-    func windowDidChangeOcclusionState(_ n: Notification) { stage.onScreen = testing || window.occlusionState.contains(.visible) }
-
-    /// Test copy only: presses at a point, drags by an amount, lets go, and reports what happened.
-    func practiceDrag() {
-        let ask = eventDir.appendingPathComponent("drag.json")
+    /// Test copy only: {"toggle": 1} shows or hides the list, {"reopen": 1} is what hook.js causes; otherwise clicks a point in the cards or the list.
+    func practice() {
+        let ask = eventDir.appendingPathComponent("click.json")
         guard let d = try? Data(contentsOf: ask), let v = try? JSONSerialization.jsonObject(with: d) as? [String: Double] else { return }
         try? FileManager.default.removeItem(at: ask)
-        let before = window.frame, small = store.small
-        let start = NSPoint(x: before.width - v["right"]!, y: before.height - v["top"]!)
-        func send(_ type: NSEvent.EventType, _ screen: NSPoint) {
-            let at = NSPoint(x: screen.x - window.frame.minX, y: screen.y - window.frame.minY)
-            NSEvent.mouseEvent(with: type, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                               context: nil, eventNumber: 1, clickCount: 1, pressure: 1).map(window.sendEvent)
-        }
-        let from = NSPoint(x: before.minX + start.x, y: before.minY + start.y)
-        // spread out like a real hand, not all in one instant
-        let still = v["dx"] == 0 && v["dy"] == 0
-        send(.leftMouseDown, from)
-        if !still {
-            for i in 1...10 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 0.02) { send(.leftMouseDragged, NSPoint(x: from.x + v["dx"]! * Double(i) / 10, y: from.y + v["dy"]! * Double(i) / 10)) }
+        if v["toggle"] != nil { toggleList() } else if v["reopen"] != nil { _ = applicationShouldHandleReopen(NSApp, hasVisibleWindows: false) } else {
+            let w = listOpen ? list : cards
+            let at = NSPoint(x: w.frame.width - v["right"]!, y: w.frame.height - v["top"]!)
+            func send(_ type: NSEvent.EventType) {
+                NSEvent.mouseEvent(with: type, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber,
+                                   context: nil, eventNumber: 1, clickCount: 1, pressure: 1).map(w.sendEvent)
             }
+            send(.leftMouseDown)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { send(.leftMouseUp) }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { send(.leftMouseUp, NSPoint(x: from.x + v["dx"]!, y: from.y + v["dy"]!)) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [self] in
-            let out: [String: Any] = ["dx": window.frame.minX - before.minX, "dy": window.frame.maxY - before.maxY, "pressed": store.small != small, "screens": NSScreen.screens.count]
-            try? JSONSerialization.data(withJSONObject: out).write(to: eventDir.appendingPathComponent("dragged.json"), options: .atomic)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in
+            let out: [String: Any] = ["list": list.isVisible, "cards": cards.isVisible, "height": cards.frame.height]
+            try? JSONSerialization.data(withJSONObject: out).write(to: eventDir.appendingPathComponent("clicked.json"), options: .atomic)
         }
     }
 
     /// Test copy only: saves a picture of its own window when asked.
     func picture() {
         let want = eventDir.appendingPathComponent("picture-please")
-        guard FileManager.default.fileExists(atPath: want.path), let v = window.contentView,
+        guard FileManager.default.fileExists(atPath: want.path), let v = (listOpen ? list : cards).contentView,
               let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(v.bounds.width * 2), pixelsHigh: Int(v.bounds.height * 2), bitsPerSample: 8,
                                          samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return }
         rep.size = v.bounds.size
